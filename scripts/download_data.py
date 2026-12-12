@@ -2,7 +2,8 @@
 
 Prerequisites:
   1. Accept the competition rules at https://www.kaggle.com/c/ieee-fraud-detection/rules
-  2. Put your API token at ~/.kaggle/kaggle.json (or set KAGGLE_USERNAME / KAGGLE_KEY).
+  2. Authenticate with any of: `kaggle auth login`, a token in ~/.kaggle/access_token or
+     KAGGLE_API_TOKEN, or a legacy ~/.kaggle/kaggle.json.
 
 Only the labelled training tables are used (train_transaction, train_identity);
 Kaggle's test set has no labels, so we carve our own time-based test split.
