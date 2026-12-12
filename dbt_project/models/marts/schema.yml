@@ -1,0 +1,22 @@
+version: 2
+
+models:
+  - name: fct_model_input
+    description: >
+      Model training table. One row per transaction, features + label + time-based
+      split (first 70% of days train, next 15% valid, last 15% test).
+    columns:
+      - name: transaction_id
+        data_tests: [not_null, unique]
+      - name: is_fraud
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+      - name: split
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['train', 'valid', 'test']

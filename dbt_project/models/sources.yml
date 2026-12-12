@@ -1,0 +1,10 @@
+version: 2
+
+sources:
+  - name: spark
+    description: Parquet written by the PySpark feature pipeline (spark/features.py).
+    tables:
+      - name: features
+        description: One row per transaction with raw IEEE-CIS fields plus point-in-time engineered features.
+        meta:
+          external_location: "read_parquet('{{ env_var('DATA_DIR', '../data') }}/processed/features.parquet/*.parquet')"

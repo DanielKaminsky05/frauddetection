@@ -1,0 +1,8 @@
+# Local DuckDB warehouse; no cloud account needed.
+fraud:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('DATA_DIR', '../data') }}/warehouse.duckdb"
+      threads: 4

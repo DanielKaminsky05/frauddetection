@@ -1,0 +1,17 @@
+version: 2
+
+models:
+  - name: int_card_daily
+    description: One row per card per active day with spend, fraud counts and prior-day history.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [card_id, transaction_day]
+    columns:
+      - name: card_id
+        data_tests: [not_null]
+      - name: n_txn
+        data_tests: [not_null, non_negative]
+      - name: n_fraud
+        description: Fraud count for monitoring only; never used as a feature (labels arrive late).
+        data_tests: [not_null, non_negative]

@@ -1,0 +1,36 @@
+version: 2
+
+models:
+  - name: stg_transactions
+    description: Typed, renamed IEEE-CIS transactions joined to identity, with Spark-engineered point-in-time features.
+    columns:
+      - name: transaction_id
+        description: Primary key from IEEE-CIS.
+        data_tests: [not_null, unique]
+      - name: is_fraud
+        description: 1 if the transaction was later charged back as fraud.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+      - name: card_id
+        description: Synthetic card ID = card1 + addr1 + floor(day - D1). See spark/features.py.
+        data_tests: [not_null]
+      - name: transaction_dt
+        description: Seconds since the dataset's reference time.
+        data_tests: [not_null]
+      - name: amount
+        description: Transaction amount in USD.
+        data_tests: [not_null, non_negative]
+      - name: card_txn_count_24h
+        description: Number of prior transactions on this card in the previous 24h.
+        data_tests: [not_null, non_negative]
+      - name: card_amt_sum_7d
+        description: Amount spent on this card in the previous 7 days.
+        data_tests: [not_null, non_negative]
+      - name: product_cd
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['W', 'C', 'R', 'H', 'S']
