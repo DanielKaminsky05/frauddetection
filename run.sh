@@ -25,7 +25,7 @@ dbt_run()  {
 }
 train()    { step "model: train";                 $PY -m model.train; }
 evaluate() { step "model: evaluate";              $PY -m model.evaluate; }
-app()      { $PY -m streamlit run app/streamlit_app.py; }
+app()      { $PY -m streamlit run app/streamlit_app.py --server.address "${APP_ADDRESS:-localhost}"; }
 
 case "${1:-all}" in
   all)      data; ingest; features; dbt_run; train; evaluate ;;
