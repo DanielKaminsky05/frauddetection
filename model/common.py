@@ -1,6 +1,9 @@
 """Shared paths, data loading, feature preparation and chart styling."""
 
+import json
 import os
+import re
+import shutil
 from pathlib import Path
 
 import duckdb
@@ -23,7 +26,42 @@ NON_FEATURES = {
     "transaction_id", "is_fraud", "split", "card_id", "transaction_dt", "transaction_day",
     "transaction_ts", "p_emaildomain", "r_emaildomain", "device_info",
 }
-CATEGORICAL = ["product_cd", "card_network", "card_type", "device_type"]
+CATEGORICAL = ["product_cd", "card_network", "card_type", "device_type", "m4"]
+
+# Optional feature groups (matched on column name). Everything else is the baseline feature set.
+# model/feature_set.json lists the groups the production model uses; model/experiments.py picks them.
+FEATURE_GROUPS = {
+    "d_raw": r"^d\d+$",
+    "d_norm": r"^d\d+_norm$",
+    "uid": r"^uid_",
+    "v": r"^v\d+$",
+    "id": r"^id_\d+$",
+    "graph": r"^(fp_|card1_n_cards|card_max_fp)",
+    "seq": r"^seq_",
+}
+FEATURE_SET = REPO_ROOT / "model" / "feature_set.json"
+
+
+def group_of(col: str) -> str | None:
+    return next((g for g, pat in FEATURE_GROUPS.items() if re.search(pat, col)), None)
+
+
+def select_columns(columns, include=(), drop=(), extra=(), exclude=()) -> list[str]:
+    """Baseline columns (outside FEATURE_GROUPS, plus raw D columns unless dropped), the included
+    groups, and any extra individual columns (e.g. a reduced subset of V columns)."""
+    groups = set(include) | ({"d_raw"} - set(drop))
+    extra, exclude = set(extra), set(exclude)
+    return [c for c in columns
+            if (group_of(c) is None or group_of(c) in groups or c in extra) and c not in exclude]
+
+
+def production_columns(columns) -> list[str]:
+    cfg = json.loads(FEATURE_SET.read_text(encoding="utf-8")) if FEATURE_SET.exists() else {}
+    return select_columns(columns, cfg.get("groups", []), cfg.get("drop_groups", []),
+                          cfg.get("extra_columns", []), cfg.get("exclude_columns", []))
+
+# XGBoost device: set XGB_DEVICE=cpu|cuda, otherwise use the GPU when an NVIDIA driver is present.
+XGB_DEVICE = os.environ.get("XGB_DEVICE") or ("cuda" if shutil.which("nvidia-smi") else "cpu")
 
 # Business assumptions for the dollar view.
 REVIEW_COST = 5.0       # analyst time per alert, $
@@ -36,8 +74,17 @@ STATUS_CRITICAL, STATUS_GOOD = "#d03b3b", "#0ca30c"
 
 
 def load_model_input() -> pd.DataFrame:
+    """fct_model_input from the dbt warehouse, plus card-sequence embeddings if they've been built
+    (model/sequence_model.py writes them; they are only used if model/feature_set.json asks)."""
     with duckdb.connect(str(WAREHOUSE), read_only=True) as con:
-        return con.execute("select * from fct_model_input order by transaction_dt, transaction_id").df()
+        df = con.execute("select * from fct_model_input order by transaction_dt, transaction_id").df()
+    # float32 halves memory for the ~500-column table; no feature here needs double precision.
+    df = df.astype({c: "float32" for c in df.columns
+                    if df[c].dtype == "float64" and c not in ("amount", "transaction_dt")})
+    seq_path = ARTIFACTS / "seq_embeddings.parquet"
+    if seq_path.exists():
+        df = df.merge(pd.read_parquet(seq_path), on="transaction_id", how="left")
+    return df
 
 
 def feature_frame(df: pd.DataFrame, categories: dict | None = None) -> tuple[pd.DataFrame, dict]:
@@ -49,7 +96,7 @@ def feature_frame(df: pd.DataFrame, categories: dict | None = None) -> tuple[pd.
     X = df[[c for c in df.columns if c not in NON_FEATURES and c not in CATEGORICAL]].astype("float32")
     for col, cats in categories.items():
         for cat in cats:
-            X[f"{col}={cat}"] = (df[col] == cat).astype("float32")
+            X[f"{col}={cat}".lower()] = (df[col] == cat).astype("float32")
     return X, categories
 
 
