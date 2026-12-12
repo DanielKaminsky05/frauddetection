@@ -1,0 +1,27 @@
+# data (never committed; see scripts/download_data.py)
+data/
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# model artifacts (rebuilt by `make all`)
+artifacts/
+
+# dbt
+dbt_project/target/
+dbt_project/dbt_packages/
+dbt_project/logs/
+logs/
+
+# local spark / hadoop helpers
+tools/
+spark-warehouse/
+metastore_db/
+derby.log
+
+# secrets
+kaggle.json
+.env
