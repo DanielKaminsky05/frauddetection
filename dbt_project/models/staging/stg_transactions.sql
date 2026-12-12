@@ -46,8 +46,10 @@ select
     {% endfor %}
     {% for i in range(1, 16) %}cast(D{{ i }} as double) as d{{ i }},
     {% endfor %}
-    {% for i in range(1, 10) %}case M{{ i }} when 'T' then 1 when 'F' then 0 end as m{{ i }},
+    -- M1-M3, M5-M9 are T/F flags; M4 is categorical (M0/M1/M2)
+    {% for i in range(1, 10) if i != 4 %}case M{{ i }} when 'T' then 1 when 'F' then 0 end as m{{ i }},
     {% endfor %}
+    M4                                                     as m4,
 
     -- engineered in Spark (point-in-time)
     card_txn_count_1h,
@@ -76,6 +78,32 @@ select
     freq_addr1,
     freq_p_emaildomain,
     freq_r_emaildomain,
-    freq_deviceinfo
+    freq_deviceinfo,
+
+    -- IEEE-CIS 1st-place style features, made point-in-time (spark/features.py)
+    {% for n in [1, 2, 3, 4, 5, 6, 10, 11, 12, 14, 15] %}d{{ n }}_norm,
+    {% endfor %}
+    {% for i in range(1, 15) %}uid_c{{ i }}_mean,
+    {% endfor %}
+    {% for i in [1, 2, 3, 5, 6, 7, 8, 9] %}uid_m{{ i }}_mean,
+    {% endfor %}
+    uid_dist1_mean,
+    uid_d4_norm_mean,
+    uid_d10_norm_mean,
+    uid_d15_norm_mean,
+    uid_d15_norm_std,
+
+    -- entity-graph features
+    fp_n_cards_so_far,
+    fp_txn_count_7d,
+    fp_new_cards_7d,
+    card1_n_cards_so_far,
+    card_max_fp_cards_so_far,
+
+    -- numeric identity fields and Vesta's masked V features
+    {% for i in range(1, 12) %}cast(id_{{ '%02d' % i }} as double) as id_{{ '%02d' % i }},
+    {% endfor %}
+    {% for i in range(1, 340) %}cast(V{{ i }} as double) as v{{ i }}{{ "," if not loop.last }}
+    {% endfor %}
 
 from source
