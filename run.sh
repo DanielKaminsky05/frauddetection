@@ -12,7 +12,7 @@ else PY=python; fi
 export DATA_DIR="${DATA_DIR:-$(pwd -W 2>/dev/null || pwd)/data}"
 DBT="$(dirname "$PY")/dbt"; [[ -x "$DBT" || -x "$DBT.exe" ]] || DBT=dbt
 
-export PYTHONUTF8=1
+export PYTHONUTF8=1 PYTHONUNBUFFERED=1
 
 step() { echo; echo "==> $1"; }
 
@@ -23,12 +23,16 @@ dbt_run()  {
   step "dbt: build models + tests"
   (cd dbt_project && $DBT build --profiles-dir . && $DBT docs generate --profiles-dir .)
 }
+sequence() { step "model: card-sequence embeddings"; $PY -m model.sequence_model; }
+experiments() { step "model: feature/model experiments (validation only)"; $PY -m model.experiments; }
 train()    { step "model: train";                 $PY -m model.train; }
 evaluate() { step "model: evaluate";              $PY -m model.evaluate; }
 app()      { $PY -m streamlit run app/streamlit_app.py --server.address "${APP_ADDRESS:-localhost}"; }
 
 case "${1:-all}" in
-  all)      data; ingest; features; dbt_run; train; evaluate ;;
+  all)      data; ingest; features; dbt_run; sequence; train; evaluate ;;
+  sequence) sequence ;;
+  experiments) experiments ;;
   data)     data ;;
   ingest)   ingest ;;
   features) features ;;

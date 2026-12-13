@@ -28,6 +28,7 @@ def load():
     df = load_model_input()
     df = df[df["split"] == "test"].reset_index(drop=True)
     X, _ = feature_frame(df, meta["categories"])
+    X = X[meta["feature_names"]]
     preds = pd.read_parquet(ARTIFACTS / "predictions.parquet")
     df = df.merge(preds[["transaction_id", "score_xgb", "prob_xgb"]], on="transaction_id")
     alert_cutoff = np.quantile(df["score_xgb"], 1 - ALERT_RATE)

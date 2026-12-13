@@ -97,6 +97,70 @@ def psi(expected: np.ndarray, actual: np.ndarray, bins: int = 10) -> float:
     return float(np.sum((a - e) * np.log(a / e)))
 
 
+def conformal_triage(p_valid, y_valid, p_test, y_test, amount_test, alpha_fraud=0.05, alpha_legit=0.01):
+    """Class-conditional (Mondrian) split conformal prediction, calibrated on the validation period.
+
+    Each transaction gets a prediction set C(x) = {y : nonconformity_y(x) <= q_y}, with
+    nonconformity p(fraud) for "legit" and 1 - p(fraud) for "fraud". Per-class coverage guarantee
+    (under exchangeability): at most alpha_fraud of frauds are excluded from "fraud", i.e. land in
+    auto-approve; at most alpha_legit of legit transactions land in auto-decline.
+      C = {legit} -> auto-approve,  C = {fraud} -> auto-decline,  otherwise -> manual review.
+    """
+    def q(scores, alpha):
+        n = len(scores)
+        return float(np.quantile(scores, min(1.0, np.ceil((n + 1) * (1 - alpha)) / n), method="higher"))
+
+    q_legit = q(p_valid[y_valid == 0], alpha_legit)       # legit included if p <= q_legit
+    q_fraud = q(1 - p_valid[y_valid == 1], alpha_fraud)   # fraud included if 1 - p <= q_fraud
+    has_legit, has_fraud = p_test <= q_legit, (1 - p_test) <= q_fraud
+    band = np.where(has_legit & ~has_fraud, "auto_approve",
+                    np.where(has_fraud & ~has_legit, "auto_decline", "review"))
+    out = {"alpha_fraud": alpha_fraud, "alpha_legit": alpha_legit,
+           "approve_if_p_below": float(1 - q_fraud), "decline_if_p_above": float(q_legit)}
+    for b in ("auto_approve", "review", "auto_decline"):
+        m = band == b
+        out[b] = {"share": float(m.mean()), "n": int(m.sum()), "fraud_rate": float(y_test[m].mean()) if m.any() else 0.0,
+                  "share_of_all_fraud": float(y_test[m].sum() / y_test.sum()),
+                  "share_of_fraud_dollars": float(amount_test[m & (y_test == 1)].sum() / amount_test[y_test == 1].sum())}
+    out["fraud_auto_approved"] = out["auto_approve"]["share_of_all_fraud"]
+    out["legit_auto_declined"] = float(((band == "auto_decline") & (y_test == 0)).sum() / (y_test == 0).sum())
+    return out
+
+
+def weekly_monitoring(preds: pd.DataFrame) -> pd.DataFrame:
+    """Walk-forward view: PR-AUC and recall at the 1% budget for each week after training."""
+    rows = []
+    post = preds[preds["split"] != "train"].copy()
+    post["week"] = (post["transaction_dt"] // (7 * 86400)).astype(int)
+    for week, g in post.groupby("week"):
+        if g["is_fraud"].sum() < 10 or len(g) < 2000:
+            continue  # partial weeks at the edges
+        y = g["is_fraud"].to_numpy()
+        row = {"week": int(week), "split": g["split"].iloc[0], "n": len(g), "fraud_rate": float(y.mean())}
+        for m in ("xgb", "lr"):
+            s = g[f"score_{m}"].to_numpy()
+            row[f"pr_auc_{m}"] = float(average_precision_score(y, s))
+            row[f"recall_1pct_{m}"] = float((top_k_mask(s, ALERT_RATE) & (y == 1)).sum() / y.sum())
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def plot_weekly(weekly: pd.DataFrame):
+    fig, ax = new_figure(7, 4)
+    x = np.arange(len(weekly))
+    for m in ("xgb", "lr"):
+        ax.plot(x, weekly[f"pr_auc_{m}"], color=SERIES[m], linewidth=2, marker="o", ms=4, label=LABELS[m])
+    first_test = int(np.argmax(weekly["split"].to_numpy() == "test"))
+    ax.axvline(first_test - 0.5, color=MUTED, linewidth=1, linestyle="--")
+    ax.text(first_test - 0.4, 0.03, "test period →", color=MUTED, fontsize=8)
+    ax.text(first_test - 0.6, 0.03, "← validation", color=MUTED, fontsize=8, ha="right")
+    ax.set_xticks(x, [f"W{i + 1}" for i in x])
+    ax.set_ylim(0, 1)
+    style_axes(ax, "Weekly PR-AUC after the training period", "Week after training ends", "PR-AUC")
+    ax.legend(frameon=False, fontsize=9, labelcolor=INK, loc="upper right")
+    save(fig, "weekly_pr_auc.png")
+
+
 # --- charts --------------------------------------------------------------------------------
 
 def plot_pr(y, scores, ops):
@@ -193,6 +257,7 @@ def main() -> None:
     # --- SHAP (exact TreeSHAP from XGBoost, in log-odds space) ---------------------------
     df = load_model_input()
     X, _ = feature_frame(df, meta["categories"])
+    X = X[meta["feature_names"]]
     X_train, X_test = X[(df["split"] == "train").to_numpy()], X[(df["split"] == "test").to_numpy()]
     booster = xgb.Booster()
     booster.load_model(ARTIFACTS / "xgb.json")
@@ -240,6 +305,13 @@ def main() -> None:
     results["psi_flagged"] = [f for f, v in psi_vals.items() if v > PSI_ALERT]
     plot_psi(psi_vals)
 
+    # --- Conformal triage bands and weekly monitoring ---------------------------------------
+    results["conformal"] = conformal_triage(valid["prob_xgb"].to_numpy(), valid["is_fraud"].to_numpy(),
+                                            probs["xgb"], y, amount)
+    weekly = weekly_monitoring(preds)
+    results["weekly"] = weekly.to_dict(orient="records")
+    plot_weekly(weekly)
+
     results["train_log"] = train_log
     (REPORTS / "metrics.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     (REPORTS / "results.md").write_text(results_markdown(results), encoding="utf-8")
@@ -276,6 +348,22 @@ def results_markdown(r: dict) -> str:
     for m in ("lr", "xgb"):
         lines.append(cost_row(m, "cost_threshold", "cost-optimal threshold (fit on valid)"))
         lines.append(cost_row(m, "expected_value_rule", "flag if p * amount > (1 - p) * $5"))
+    c = r["conformal"]
+    lines += ["", f"Conformal triage (calibrated on validation; target: <= {c['alpha_fraud']:.0%} of fraud "
+              f"auto-approved, <= {c['alpha_legit']:.0%} of legit auto-declined):", "",
+              "| Band | Share of transactions | Fraud rate in band | Share of all fraud | Share of fraud $ |",
+              "|---|---|---|---|---|"]
+    for b in ("auto_approve", "review", "auto_decline"):
+        x = c[b]
+        lines.append(f"| {b.replace('_', '-')} | {x['share']:.1%} | {x['fraud_rate']:.2%} | "
+                     f"{x['share_of_all_fraud']:.1%} | {x['share_of_fraud_dollars']:.1%} |")
+    lines += ["", f"Realised on test: {c['fraud_auto_approved']:.1%} of fraud auto-approved, "
+              f"{c['legit_auto_declined']:.2%} of legit auto-declined."]
+    lines += ["", "| Week | Split | Fraud rate | PR-AUC XGBoost | PR-AUC LR | Recall @ 1% XGBoost |",
+              "|---|---|---|---|---|---|"]
+    for i, w in enumerate(r["weekly"]):
+        lines.append(f"| W{i + 1} | {w['split']} | {w['fraud_rate']:.2%} | {w['pr_auc_xgb']:.3f} | "
+                     f"{w['pr_auc_lr']:.3f} | {w['recall_1pct_xgb']:.1%} |")
     lines += ["", "| Feature | PSI train→test | Drift |", "|---|---|---|"]
     lines += [f"| `{f}` | {v:.3f} | {'**> 0.2**' if v > PSI_ALERT else ''} |" for f, v in r["psi"].items()]
     return "\n".join(lines) + "\n"

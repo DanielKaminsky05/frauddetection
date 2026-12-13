@@ -1,6 +1,8 @@
 """Train the baseline (logistic regression) and main model (XGBoost) on the time-based split.
 
 - Hyperparameters and the class-imbalance strategy are chosen on the validation period only.
+- XGBoost's number of trees is found by early stopping on the last 10% of *training* days, then
+  the model is refit on all training data, so validation stays a clean tuning/calibration set.
 - Probabilities are calibrated with isotonic regression fitted on the validation period.
 - The test period is not touched here except to write out predictions for evaluate.py.
 """
@@ -19,7 +21,9 @@ from sklearn.metrics import average_precision_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
-from model.common import ARTIFACTS, REPORTS, feature_frame, load_model_input, signed_log1p
+from model.common import (
+    ARTIFACTS, REPORTS, XGB_DEVICE, feature_frame, load_model_input, production_columns, signed_log1p,
+)
 
 SEED = 42
 XGB_GRID = [
@@ -28,16 +32,24 @@ XGB_GRID = [
     {"max_depth": 10, "min_child_weight": 5},
 ]
 XGB_BASE = dict(
-    n_estimators=3000, learning_rate=0.05, subsample=0.8, colsample_bytree=0.5,
-    tree_method="hist", eval_metric="aucpr", early_stopping_rounds=150,
-    n_jobs=-1, random_state=SEED,
+    learning_rate=0.08, subsample=0.8, colsample_bytree=0.5, tree_method="hist",
+    device=XGB_DEVICE, eval_metric="aucpr", n_jobs=-1, random_state=SEED,
 )
+MIN_TREES = 300
 
 
-def fit_xgb(X_tr, y_tr, X_va, y_va, params, scale_pos_weight):
-    model = xgb.XGBClassifier(**XGB_BASE, **params, scale_pos_weight=scale_pos_weight)
-    model.fit(X_tr, y_tr, eval_set=[(X_va, y_va)], verbose=False)
-    return model, average_precision_score(y_va, model.predict_proba(X_va)[:, 1])
+def fit_xgb(X_tr, y_tr, es_mask, X_va, y_va, params, reweight):
+    """Early-stop on the last 10% of training days, refit on all of train, score validation."""
+    def spw(y):
+        return float((y == 0).sum() / (y == 1).sum()) if reweight else 1.0
+
+    probe = xgb.XGBClassifier(**XGB_BASE, **params, n_estimators=4000, early_stopping_rounds=400,
+                              scale_pos_weight=spw(y_tr[~es_mask]))
+    probe.fit(X_tr[~es_mask], y_tr[~es_mask], eval_set=[(X_tr[es_mask], y_tr[es_mask])], verbose=False)
+    n_trees = max(probe.best_iteration + 1, MIN_TREES)
+    model = xgb.XGBClassifier(**XGB_BASE, **params, n_estimators=n_trees, scale_pos_weight=spw(y_tr))
+    model.fit(X_tr, y_tr, verbose=False)
+    return model, average_precision_score(y_va, model.predict_proba(X_va)[:, 1]), n_trees
 
 
 def main() -> None:
@@ -47,9 +59,12 @@ def main() -> None:
 
     df = load_model_input()
     X, categories = feature_frame(df)
+    X = X[production_columns(X.columns)]
     y = df["is_fraud"].to_numpy()
     idx = {s: (df["split"] == s).to_numpy() for s in ("train", "valid", "test")}
     X_tr, y_tr = X[idx["train"]], y[idx["train"]]
+    train_days = df.loc[idx["train"], "transaction_day"].to_numpy()
+    es_mask = train_days >= np.unique(train_days)[int(len(np.unique(train_days)) * 0.9)]
     X_va, y_va = X[idx["valid"]], y[idx["valid"]]
     print(f"features={X.shape[1]} " + " ".join(
         f"{s}={m.sum():,} ({y[m].mean():.2%} fraud)" for s, m in idx.items()))
@@ -81,17 +96,17 @@ def main() -> None:
     spw = float((y_tr == 0).sum() / (y_tr == 1).sum())
     grid = []
     for params in XGB_GRID:
-        model, ap = fit_xgb(X_tr, y_tr, X_va, y_va, params, spw)
-        grid.append((params, model, ap))
-        print(f"  XGB {params} spw={spw:.1f}: valid PR-AUC={ap:.4f} trees={model.best_iteration + 1}")
-    best_params, xgb_weighted, ap_weighted = max(grid, key=lambda g: g[2])
-    xgb_unweighted, ap_unweighted = fit_xgb(X_tr, y_tr, X_va, y_va, best_params, 1.0)
-    print(f"  XGB {best_params} spw=1: valid PR-AUC={ap_unweighted:.4f}")
+        model, ap, n_trees = fit_xgb(X_tr, y_tr, es_mask, X_va, y_va, params, reweight=True)
+        grid.append((params, model, ap, n_trees))
+        print(f"  XGB {params} spw={spw:.1f}: valid PR-AUC={ap:.4f} trees={n_trees}", flush=True)
+    best_params, xgb_weighted, ap_weighted, _ = max(grid, key=lambda g: g[2])
+    xgb_unweighted, ap_unweighted, _ = fit_xgb(X_tr, y_tr, es_mask, X_va, y_va, best_params, reweight=False)
+    print(f"  XGB {best_params} spw=1: valid PR-AUC={ap_unweighted:.4f}", flush=True)
 
     use_weighted = ap_weighted >= ap_unweighted
     xgb_main = xgb_weighted if use_weighted else xgb_unweighted
     log["xgb"] = {
-        "grid": [{**p, "valid_pr_auc": ap, "n_trees": m.best_iteration + 1} for p, m, ap in grid],
+        "grid": [{**p, "valid_pr_auc": ap, "n_trees": n} for p, _, ap, n in grid],
         "best_params": best_params,
         "scale_pos_weight": spw,
         "valid_pr_auc_weighted": ap_weighted,

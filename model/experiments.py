@@ -278,7 +278,7 @@ def main():
         top = list(imp.index[:40])
         rng = np.random.default_rng(SEED)
         idx = np.sort(rng.choice(np.flatnonzero(d.train), size=min(250_000, d.train.sum()), replace=False))
-        ebm = ExplainableBoostingClassifier(interactions=10, outer_bags=4, random_state=SEED, n_jobs=-1)
+        ebm = ExplainableBoostingClassifier(interactions=10, outer_bags=4, random_state=SEED, n_jobs=2)
         ebm.fit(d.X.iloc[idx][top], d.y[idx])
         s = ebm.predict_proba(d.X.loc[d.valid, top])[:, 1]
         record("ebm", "Explainable Boosting Machine, top-40 features, 250K-row sample",
