@@ -81,18 +81,22 @@ def xgb_params(p, y):
             "scale_pos_weight": spw_value(y, mode), **p}
 
 
-def xgb_fit_valid(d, cols, p, patience=300, min_trees=300):
+def xgb_fit_valid(d, cols, p, patience=300, min_trees=300, train_mask=None):
     """Early-stop on the last 10% of train days (metric: ROC-AUC), refit on all train, score valid."""
-    inner, es = qdm(d, d.fit_inner, cols), None
-    es = qdm(d, d.es, cols, ref=inner)
-    probe = xgb.train(xgb_params(p, d.y[d.fit_inner]), inner, num_boost_round=20000,
+    train_mask = d.train if train_mask is None else train_mask
+    days = np.unique(d.day[train_mask])
+    fit_inner = train_mask & (d.day < days[int(len(days) * 0.9)])
+    es_mask = train_mask & ~fit_inner
+    inner = qdm(d, fit_inner, cols)
+    es = qdm(d, es_mask, cols, ref=inner)
+    probe = xgb.train(xgb_params(p, d.y[fit_inner]), inner, num_boost_round=20000,
                       evals=[(es, "es")], early_stopping_rounds=patience, verbose_eval=500)
     es_auc = float(probe.best_score)
     # 10% more rows in the refit, so slightly more trees.
     n_trees = max(int((probe.best_iteration + 1) * 1.1), min_trees)
     del inner, es, probe
-    full = qdm(d, d.train, cols)
-    model = xgb.train(xgb_params(p, d.y[d.train]), full, num_boost_round=n_trees, verbose_eval=False)
+    full = qdm(d, train_mask, cols)
+    model = xgb.train(xgb_params(p, d.y[train_mask]), full, num_boost_round=n_trees, verbose_eval=False)
     del full
     s = model.inplace_predict(d.X.loc[d.valid, cols])
     return model, s, n_trees, es_auc
@@ -100,18 +104,23 @@ def xgb_fit_valid(d, cols, p, patience=300, min_trees=300):
 
 # --- stages -------------------------------------------------------------------------------------
 
-def stage_sanity(d):
-    """Disproof check: with shuffled training labels nothing should generalise (ROC-AUC ~0.5).
-    A clearly higher score would mean a leak through the features or the split."""
+def stage_sanity(d, n_seeds=8):
+    """Disproof check: train on shuffled labels. Any single fit is an arbitrary function of very
+    predictive features, so its ROC-AUC can land anywhere near 0.5 by chance; a leak would show up
+    as the *average* over several shuffles sitting clearly above 0.5."""
     cols = combined_columns(d)
-    rng = np.random.default_rng(SEED)
-    y_shuf = d.y.copy()
-    y_shuf[d.train] = rng.permutation(y_shuf[d.train])
-    dm = xgb.QuantileDMatrix(d.X.loc[d.train, cols], label=y_shuf[d.train], max_bin=MAX_BIN)
-    m = xgb.train(xgb_params({"max_depth": 8, "eta": 0.05}, y_shuf[d.train]), dm, num_boost_round=300)
-    s = m.inplace_predict(d.X.loc[d.valid, cols])
-    save("sanity_shuffled_labels", {"desc": "labels shuffled within train (expect ~0.5)",
-                                    **valid_metrics(d.y[d.valid], s)})
+    X_va = d.X.loc[d.valid, cols]
+    aucs = []
+    for seed in range(n_seeds):
+        y_shuf = np.random.default_rng(seed).permutation(d.y[d.train])
+        dm = xgb.QuantileDMatrix(d.X.loc[d.train, cols], label=y_shuf, max_bin=MAX_BIN)
+        p = {"max_depth": 8, "eta": 0.05, "min_child_weight": 50, "spw_mode": "none"}
+        m = xgb.train(xgb_params(p, y_shuf), dm, num_boost_round=300)
+        aucs.append(float(roc_auc_score(d.y[d.valid], m.inplace_predict(X_va))))
+        del dm, m
+    save("sanity_shuffled_labels", {"desc": f"labels shuffled within train, {n_seeds} seeds (expect ~0.5)",
+                                    "mean_valid_roc_auc": float(np.mean(aucs)),
+                                    "sd_valid_roc_auc": float(np.std(aucs)), "per_seed": aucs})
 
 
 def stage_adversarial(d):
@@ -329,7 +338,29 @@ def stage_bootstrap(d, n_boot=1000):
     print(json.dumps(out, indent=2))
 
 
+def stage_label_delay(d, days_delay=30):
+    """Disproof check. At deployment, chargebacks for the most recent weeks haven't arrived, so the
+    newest training rows have no labels yet. Retrain the tuned model without the last 30 days and
+    report seen- vs new-card performance (seen = card appears in the labelled training rows)."""
+    r = load()
+    cols, p = r["xgb_tuned"]["columns"], r["xgb_tuned"]["params"]
+    mask = d.train & (d.dt <= d.dt[d.train].max() - days_delay * 86400)
+    model, s, n, es_auc = xgb_fit_valid(d, cols, p, patience=500, train_mask=mask)
+    save_scores("label_delay", s)
+    y = d.y[d.valid]
+    seen = d.df["card_id"].isin(set(d.df.loc[mask, "card_id"])).to_numpy()[d.valid]
+    by_group = {}
+    for name in ("xgb_tuned", "label_delay"):
+        sc = np.load(PRED_DIR / f"{name}.npy")
+        by_group[name] = {"seen_roc_auc": float(roc_auc_score(y[seen], sc[seen])),
+                          "new_roc_auc": float(roc_auc_score(y[~seen], sc[~seen]))}
+    save("label_delay", {"desc": f"tuned XGB trained without the last {days_delay} days of labels",
+                         **valid_metrics(y, s), "n_trees": n, "share_seen": float(seen.mean()),
+                         "by_group": by_group})
+
+
 STAGES = {
+    "label_delay": stage_label_delay,
     "sanity": stage_sanity, "adversarial": stage_adversarial, "xgb_auc_es": stage_xgb_auc_es,
     "drop_drift": stage_drop_drift, "optuna_xgb": stage_optuna_xgb, "xgb_tuned": stage_xgb_tuned,
     "lgb": stage_lgb, "catboost": stage_catboost, "blend": stage_blend, "card_avg": stage_card_avg,

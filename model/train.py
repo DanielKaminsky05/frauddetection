@@ -1,8 +1,9 @@
 """Train the baseline (logistic regression) and main model (XGBoost) on the time-based split.
 
-- Hyperparameters and the class-imbalance strategy are chosen on the validation period only.
-- XGBoost's number of trees is found by early stopping on the last 10% of *training* days, then
-  the model is refit on all training data, so validation stays a clean tuning/calibration set.
+- XGBoost hyperparameters come from model/xgb_params.json, found by model/tuning.py with Optuna
+  on the last 10% of *training* days only. The same slice picks the number of trees (early stopping
+  on ROC-AUC); the model is then refit on all training data.
+- The logistic-regression regularisation and the reweighting comparison use the validation period.
 - Probabilities are calibrated with isotonic regression fitted on the validation period.
 - The test period is not touched here except to write out predictions for evaluate.py.
 """
@@ -12,44 +13,45 @@ import time
 
 import joblib
 import numpy as np
-import pandas as pd
 import xgboost as xgb
 from sklearn.impute import SimpleImputer
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import average_precision_score
+from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
 from model.common import (
-    ARTIFACTS, REPORTS, XGB_DEVICE, feature_frame, load_model_input, production_columns, signed_log1p,
+    ARTIFACTS, REPO_ROOT, REPORTS, XGB_DEVICE, feature_frame, load_model_input, production_columns,
+    signed_log1p,
 )
 
 SEED = 42
-XGB_GRID = [
-    {"max_depth": 6, "min_child_weight": 1},
-    {"max_depth": 8, "min_child_weight": 3},
-    {"max_depth": 10, "min_child_weight": 5},
-]
-XGB_BASE = dict(
-    learning_rate=0.08, subsample=0.8, colsample_bytree=0.5, tree_method="hist",
-    device=XGB_DEVICE, eval_metric="aucpr", n_jobs=-1, random_state=SEED,
-)
+MAX_BIN = 256
 MIN_TREES = 300
+XGB_PARAMS = REPO_ROOT / "model" / "xgb_params.json"
 
 
-def fit_xgb(X_tr, y_tr, es_mask, X_va, y_va, params, reweight):
-    """Early-stop on the last 10% of training days, refit on all of train, score validation."""
-    def spw(y):
-        return float((y == 0).sum() / (y == 1).sum()) if reweight else 1.0
+def xgb_params(params, y, reweight):
+    p = dict(params)
+    mode = p.pop("spw_mode", "full")
+    mode = mode if reweight else "none"
+    ratio = float((y == 0).sum() / (y == 1).sum())
+    spw = {"none": 1.0, "sqrt": ratio ** 0.5, "full": ratio}[mode]
+    return {"objective": "binary:logistic", "eval_metric": "auc", "tree_method": "hist",
+            "device": XGB_DEVICE, "max_bin": MAX_BIN, "seed": SEED, "scale_pos_weight": spw, **p}
 
-    probe = xgb.XGBClassifier(**XGB_BASE, **params, n_estimators=4000, early_stopping_rounds=400,
-                              scale_pos_weight=spw(y_tr[~es_mask]))
-    probe.fit(X_tr[~es_mask], y_tr[~es_mask], eval_set=[(X_tr[es_mask], y_tr[es_mask])], verbose=False)
-    n_trees = max(probe.best_iteration + 1, MIN_TREES)
-    model = xgb.XGBClassifier(**XGB_BASE, **params, n_estimators=n_trees, scale_pos_weight=spw(y_tr))
-    model.fit(X_tr, y_tr, verbose=False)
-    return model, average_precision_score(y_va, model.predict_proba(X_va)[:, 1]), n_trees
+
+def fit_xgb(X_tr, y_tr, es_mask, params, reweight):
+    """Early-stop on the last 10% of training days, then refit on all of train."""
+    inner = xgb.QuantileDMatrix(X_tr[~es_mask], label=y_tr[~es_mask], max_bin=MAX_BIN)
+    es = xgb.QuantileDMatrix(X_tr[es_mask], label=y_tr[es_mask], ref=inner, max_bin=MAX_BIN)
+    probe = xgb.train(xgb_params(params, y_tr[~es_mask], reweight), inner, num_boost_round=20000,
+                      evals=[(es, "es")], early_stopping_rounds=500, verbose_eval=False)
+    n_trees = max(int((probe.best_iteration + 1) * 1.1), MIN_TREES)  # 10% more rows in the refit
+    del inner, es, probe
+    full = xgb.QuantileDMatrix(X_tr, label=y_tr, max_bin=MAX_BIN)
+    return xgb.train(xgb_params(params, y_tr, reweight), full, num_boost_round=n_trees), n_trees
 
 
 def main() -> None:
@@ -92,26 +94,23 @@ def main() -> None:
     lr = lr_results[best_alpha][0]
     log["lr"] = {"alpha": best_alpha, "valid_pr_auc": {str(a): v for a, (_, v) in lr_results.items()}}
 
-    # --- XGBoost: tune depth with reweighting, then compare against no reweighting -------
-    spw = float((y_tr == 0).sum() / (y_tr == 1).sum())
-    grid = []
-    for params in XGB_GRID:
-        model, ap, n_trees = fit_xgb(X_tr, y_tr, es_mask, X_va, y_va, params, reweight=True)
-        grid.append((params, model, ap, n_trees))
-        print(f"  XGB {params} spw={spw:.1f}: valid PR-AUC={ap:.4f} trees={n_trees}", flush=True)
-    best_params, xgb_weighted, ap_weighted, _ = max(grid, key=lambda g: g[2])
-    xgb_unweighted, ap_unweighted, _ = fit_xgb(X_tr, y_tr, es_mask, X_va, y_va, best_params, reweight=False)
-    print(f"  XGB {best_params} spw=1: valid PR-AUC={ap_unweighted:.4f}", flush=True)
-
-    use_weighted = ap_weighted >= ap_unweighted
-    xgb_main = xgb_weighted if use_weighted else xgb_unweighted
+    # --- XGBoost: tuned params, with vs. without class reweighting ---------------------
+    cfg = json.loads(XGB_PARAMS.read_text(encoding="utf-8"))
+    params = cfg["params"]
+    fits = {}
+    for reweight in (True, False):
+        booster, n_trees = fit_xgb(X_tr, y_tr, es_mask, params, reweight)
+        s_va = booster.inplace_predict(X_va)
+        fits[reweight] = (booster, average_precision_score(y_va, s_va), roc_auc_score(y_va, s_va), n_trees)
+        print(f"  XGB reweight={reweight}: valid PR-AUC={fits[reweight][1]:.4f} "
+              f"ROC-AUC={fits[reweight][2]:.4f} trees={n_trees}", flush=True)
+    use_weighted = fits[True][1] >= fits[False][1]
+    xgb_main, xgb_unweighted = fits[use_weighted][0], fits[False][0]
     log["xgb"] = {
-        "grid": [{**p, "valid_pr_auc": ap, "n_trees": n} for p, _, ap, n in grid],
-        "best_params": best_params,
-        "scale_pos_weight": spw,
-        "valid_pr_auc_weighted": ap_weighted,
-        "valid_pr_auc_unweighted": ap_unweighted,
-        "selected": "scale_pos_weight" if use_weighted else "unweighted",
+        "params": params, "params_source": cfg["chosen_by"],
+        "weighted": {"valid_pr_auc": fits[True][1], "valid_roc_auc": fits[True][2], "n_trees": fits[True][3]},
+        "unweighted": {"valid_pr_auc": fits[False][1], "valid_roc_auc": fits[False][2], "n_trees": fits[False][3]},
+        "selected": "reweighted" if use_weighted else "unweighted",
     }
 
     # --- Calibrate on validation, score every split --------------------------------------
@@ -119,7 +118,7 @@ def main() -> None:
     preds = df[["transaction_id", "split", "is_fraud", "amount", "transaction_dt"]].copy()
     calibrators = {}
     for name, m in models.items():
-        raw = m.predict_proba(X)[:, 1]
+        raw = m.inplace_predict(X) if isinstance(m, xgb.Booster) else m.predict_proba(X)[:, 1]
         iso = IsotonicRegression(out_of_bounds="clip", y_min=0, y_max=1)
         iso.fit(raw[idx["valid"]], y_va)
         calibrators[name] = iso
@@ -134,7 +133,7 @@ def main() -> None:
 
     log["train_seconds"] = round(time.time() - t0, 1)
     (REPORTS / "train_log.json").write_text(json.dumps(log, indent=2), encoding="utf-8")
-    print(f"selected XGB: {log['xgb']['selected']} {best_params}; LR alpha={best_alpha}; "
+    print(f"selected XGB: {log['xgb']['selected']}; LR alpha={best_alpha}; "
           f"elapsed={log['train_seconds']}s")
 
 

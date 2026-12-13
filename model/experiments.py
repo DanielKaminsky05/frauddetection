@@ -25,7 +25,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 
 from model.common import (
     ALERT_RATE, ARTIFACTS, FEATURE_GROUPS as GROUPS, FEATURE_SET, REPORTS, XGB_DEVICE, feature_frame,
-    load_model_input, production_columns, select_columns,
+    load_model_input, select_columns,
 )
 
 SEED = 42
@@ -319,23 +319,6 @@ def main():
     }
     FEATURE_SET.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {FEATURE_SET}: {cfg['chosen_by']}")
-
-    # 8. Winners' per-card prediction averaging, made causal. The 1st-place solution averaged
-    #    predictions over every transaction of a UID (including future ones); here each validation
-    #    score is blended with the mean score of that card's transactions so far in the scoring
-    #    period, including the current one. Train-period scores are in-sample, so they're not used.
-    if todo("card_score_avg"):
-        cols = production_columns(d.X.columns)
-        res, _, s = run_xgb(d, cols)
-        v = pd.DataFrame({"card_id": d.df.loc[d.valid, "card_id"].to_numpy(), "s": s})  # time order
-        g = v.groupby("card_id")["s"]
-        running = (g.cumsum() / (g.cumcount() + 1)).to_numpy()
-        y_val = d.y[d.valid]
-        by_w = {w: valid_metrics(y_val, (1 - w) * s + w * running) for w in (0.0, 0.25, 0.5, 0.75, 1.0)}
-        best_w = max(by_w, key=lambda w: by_w[w]["valid_pr_auc"])
-        record("card_score_avg", f"final feature set, score blended with the card's running mean "
-               f"score (weight {best_w})", {**by_w[best_w], "n_features": len(cols), "n_trees": res["n_trees"]},
-               weight=best_w, by_weight={str(w): m["valid_pr_auc"] for w, m in by_w.items()})
 
     print((REPORTS / "experiments.md").read_text(encoding="utf-8"))
 

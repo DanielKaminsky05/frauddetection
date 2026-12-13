@@ -1,0 +1,15 @@
+{
+  "chosen_by": "model/tuning.py: Optuna, 27 trials scored on the last 10% of training days (ROC-AUC)",
+  "params": {
+    "eta": 0.02,
+    "max_depth": 12,
+    "min_child_weight": 0.7301376833008256,
+    "subsample": 0.8537508115378196,
+    "colsample_bytree": 0.2748413138031447,
+    "colsample_bynode": 0.9259339983765593,
+    "lambda": 5.5767736727285255,
+    "alpha": 0.03582506078536168,
+    "gamma": 0.04863728801520667,
+    "spw_mode": "sqrt"
+  }
+}
