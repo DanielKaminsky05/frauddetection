@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end pipeline. Usage: bash run.sh [all|data|ingest|features|dbt|train|evaluate|app]
+# Research steps (not in `all`; their outputs are committed): sequence, experiments, tuning
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -25,12 +26,17 @@ dbt_run()  {
 }
 sequence() { step "model: card-sequence embeddings"; $PY -m model.sequence_model; }
 experiments() { step "model: feature/model experiments (validation only)"; $PY -m model.experiments; }
+tuning()   {
+  step "model: ROC-AUC tuning + robustness checks (validation only)"
+  $PY -m model.tuning sanity adversarial xgb_auc_es drop_drift optuna_xgb optuna_xgb optuna_xgb     xgb_tuned lgb catboost blend card_avg bootstrap label_delay
+}
 train()    { step "model: train";                 $PY -m model.train; }
 evaluate() { step "model: evaluate";              $PY -m model.evaluate; }
 app()      { $PY -m streamlit run app/streamlit_app.py --server.address "${APP_ADDRESS:-localhost}"; }
 
 case "${1:-all}" in
-  all)      data; ingest; features; dbt_run; sequence; train; evaluate ;;
+  all)      data; ingest; features; dbt_run; train; evaluate ;;
+  tuning)   tuning ;;
   sequence) sequence ;;
   experiments) experiments ;;
   data)     data ;;

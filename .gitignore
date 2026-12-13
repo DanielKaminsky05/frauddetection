@@ -25,3 +25,5 @@ derby.log
 # secrets
 kaggle.json
 .env
+catboost_info/
+reports/*.log

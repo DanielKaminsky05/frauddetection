@@ -1,0 +1,58 @@
+{
+  "n_features": 294,
+  "splits": {
+    "train": {
+      "rows": 437511,
+      "fraud_rate": 0.03505283295734279,
+      "first_day": 1,
+      "last_day": 127
+    },
+    "valid": {
+      "rows": 74487,
+      "fraud_rate": 0.03427443715010673,
+      "first_day": 128,
+      "last_day": 154
+    },
+    "test": {
+      "rows": 78542,
+      "fraud_rate": 0.03531868299763184,
+      "first_day": 155,
+      "last_day": 182
+    }
+  },
+  "lr": {
+    "alpha": 1.0,
+    "valid_pr_auc": {
+      "100.0": 0.43137773740034047,
+      "10.0": 0.43163579270979,
+      "1.0": 0.43169735387769936
+    }
+  },
+  "xgb": {
+    "params": {
+      "eta": 0.02,
+      "max_depth": 12,
+      "min_child_weight": 0.7301376833008256,
+      "subsample": 0.8537508115378196,
+      "colsample_bytree": 0.2748413138031447,
+      "colsample_bynode": 0.9259339983765593,
+      "lambda": 5.5767736727285255,
+      "alpha": 0.03582506078536168,
+      "gamma": 0.04863728801520667,
+      "spw_mode": "sqrt"
+    },
+    "params_source": "model/tuning.py: Optuna, 27 trials scored on the last 10% of training days (ROC-AUC)",
+    "weighted": {
+      "valid_pr_auc": 0.6515624536884961,
+      "valid_roc_auc": 0.9340101043138609,
+      "n_trees": 4046
+    },
+    "unweighted": {
+      "valid_pr_auc": 0.6295128700002739,
+      "valid_roc_auc": 0.9360393804866455,
+      "n_trees": 1538
+    },
+    "selected": "reweighted"
+  },
+  "train_seconds": 1359.4
+}
