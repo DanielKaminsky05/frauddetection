@@ -76,11 +76,16 @@ STATUS_CRITICAL, STATUS_GOOD = "#d03b3b", "#0ca30c"
 def load_model_input() -> pd.DataFrame:
     """fct_model_input from the dbt warehouse, plus card-sequence embeddings if they've been built
     (model/sequence_model.py writes them; they are only used if model/feature_set.json asks)."""
+    # Cast doubles to float in DuckDB so the ~500-column table never exists in float64 in pandas
+    # (halves peak memory); no feature here needs double precision.
     with duckdb.connect(str(WAREHOUSE), read_only=True) as con:
-        df = con.execute("select * from fct_model_input order by transaction_dt, transaction_id").df()
-    # float32 halves memory for the ~500-column table; no feature here needs double precision.
-    df = df.astype({c: "float32" for c in df.columns
-                    if df[c].dtype == "float64" and c not in ("amount", "transaction_dt")})
+        cols = con.execute("describe fct_model_input").fetchall()
+        select = ", ".join(
+            f'cast("{name}" as float) as "{name}"'
+            if dtype == "DOUBLE" and name not in ("amount", "transaction_dt") else f'"{name}"'
+            for name, dtype, *_ in cols)
+        df = con.execute(f"select {select} from fct_model_input "
+                         "order by transaction_dt, transaction_id").df()
     seq_path = ARTIFACTS / "seq_embeddings.parquet"
     if seq_path.exists():
         df = df.merge(pd.read_parquet(seq_path), on="transaction_id", how="left")
